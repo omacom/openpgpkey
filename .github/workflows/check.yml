@@ -11,26 +11,47 @@ on:
 permissions:
   contents: read
 
+env:
+  EXPECTED_FPRS: |-
+    40DFB630FF42BCFFB047046CF0134EE680CAC571
+    0C370F6E842C95CE724A651F8421F6BC798B6132
+
 jobs:
   files:
-    # The committed WKD files are exactly what gpg-wks-client writes from
-    # omarchy.gpg, and omarchy.gpg is still the key 40DFB630.
+    # omarchy.gpg holds the expected primary keys, and the committed WKD file
+    # is the exact filtered binary export of omarchy.gpg and imports cleanly.
     if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends gpg-wks-client
-      - name: omarchy.gpg is 40DFB630FF42BCFFB047046CF0134EE680CAC571
+      - name: omarchy.gpg and WKD file match expected primary keys
         run: |
-          fpr=$(gpg --with-colons --show-keys omarchy.gpg | awk -F: '$1 == "fpr" { print $10; exit }')
-          [[ $fpr == "40DFB630FF42BCFFB047046CF0134EE680CAC571" ]]
-      - name: The WKD files match omarchy.gpg
-        run: |
-          gpg-wks-client -C public/.well-known/openpgpkey --install-key ./omarchy.gpg pkgs@omarchy.org
-          git status --porcelain
-          [[ -z $(git status --porcelain) ]]
+          wkd=public/.well-known/openpgpkey/omarchy.org/hu/scsaohmoz4qo7bwupkm398ssojww4ioz
+          expected="$EXPECTED_FPRS"
+          primary_fprs() {
+            awk -F: '$1 == "pub" { want = 1; next } want && $1 == "fpr" { print $10; want = 0 }'
+          }
+
+          actual=$(gpg --batch --with-colons --show-keys omarchy.gpg | primary_fprs)
+          [[ $actual == "$expected" ]]
+
+          GNUPGHOME=$(mktemp -d)
+          export GNUPGHOME
+          verify_home=$(mktemp -d)
+          trap 'gpgconf --kill all 2>/dev/null || true; GNUPGHOME="$verify_home" gpgconf --kill all 2>/dev/null || true; rm -rf "$GNUPGHOME" "$verify_home"' EXIT
+
+          gpg --batch --quiet --import ./omarchy.gpg
+          gpg --batch --quiet \
+            --export-options export-minimal \
+            --export-filter 'keep-uid=mbox = pkgs@omarchy.org' \
+            --export > "$GNUPGHOME/wkd"
+          cmp -s "$GNUPGHOME/wkd" "$wkd"
+
+          gpg --homedir "$verify_home" --batch --quiet --import "$wkd"
+          imported=$(gpg --homedir "$verify_home" --batch --with-colons --list-keys | primary_fprs)
+          [[ $imported == "$expected" ]]
 
   live:
     # What clients get, after each deploy of main and once a day.
@@ -59,4 +80,14 @@ jobs:
           https://omarchy.org/.well-known/openpgpkey/hu/$hash?l=pkgs $dir/hu/$hash
           https://omarchy.org/.well-known/openpgpkey/policy $dir/policy
           EOF
-      - run: gpg-wks-client --check pkgs@omarchy.org
+      - name: WKD lookup imports all expected primary keys
+        run: |
+          expected="$EXPECTED_FPRS"
+          GNUPGHOME=$(mktemp -d)
+          export GNUPGHOME
+          trap 'gpgconf --kill all 2>/dev/null || true; rm -rf "$GNUPGHOME"' EXIT
+          gpg-wks-client --check pkgs@omarchy.org
+          gpg --batch --quiet --auto-key-locate clear,nodefault,wkd --locate-external-keys pkgs@omarchy.org
+          imported=$(gpg --batch --with-colons --list-keys \
+            | awk -F: '$1 == "pub" { want = 1; next } want && $1 == "fpr" { print $10; want = 0 }')
+          [[ $imported == "$expected" ]]
